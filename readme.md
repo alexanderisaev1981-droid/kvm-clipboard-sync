@@ -1,6 +1,6 @@
 # KVM Clipboard Sync (Go)
 
-[![Go Version](https://img.shields.io/badge/Go-1.18%2B-00ADD8?logo=go)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go)](https://golang.org)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows)](https://microsoft.com/windows)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE.txt)
 
@@ -33,10 +33,93 @@ When using a hardware KVM switch to toggle between two computers (e.g., Work Lap
                  (clipboard_sync.txt)
 ```
 
-1. When you copy text on Computer A, it instantly writes to a sync file on the shared USB flash drive.
+1. When you copy text on Computer A, it is written to a sync file on the shared USB flash drive (within ~1 second).
 2. When you toggle your KVM switch to Computer B, the tool detects the USB drive, reads the sync file, and updates Computer B's clipboard automatically.
 
 **No LAN, no Wi-Fi, no cloud services, and zero configuration required.**
+
+---
+
+## ⚙️ How the Sync Loop Works
+
+There is **no clipboard event listener** in this program. It is a plain polling
+loop — `runSyncLoop()` in [`main.go`](main.go) wakes up **once per second** and
+compares the clipboard with the file on the flash drive:
+
+```text
+   every 1 second
+        |
+        v
+   1. path      = <selected drive>\clipboard_sync.txt
+   2. drive mounted ?      --no-->  skip this tick
+   3. currClip  = read the CLIPBOARD
+   4. currFile  = read the FILE        (skipped when larger than 2 MB)
+        |
+        v
+   5. FLASH  -->  CLIPBOARD
+      if file changed  &&  file != ""  &&  file != clipboard
+           -> write file content into the clipboard
+           -> remember the new state
+           -> END OF TICK        (step 6 is skipped!)
+        |
+        |  only when step 5 did not run
+        v
+   6. CLIPBOARD  -->  FLASH
+      if clipboard changed  &&  clipboard != ""  &&  size <= 2 MB
+         &&  clipboard != file
+           -> write clipboard content into the file
+```
+
+**Only one direction runs per tick.** Step 5 finishes the iteration, so data
+arriving from the other computer is always applied *before* this machine pushes
+its own clipboard out. That is what prevents an endless overwrite "echo" between
+the two PCs.
+
+### Loop protection
+
+Two in-memory snapshots decide whether anything actually changed:
+
+| Variable | Meaning |
+|---|---|
+| `lastClipboardContent` | clipboard value seen on the previous tick |
+| `lastFileContent` | file value seen on the previous tick |
+
+When the app writes the file **itself**, it immediately records that value into
+`lastFileContent`. On the next tick the file no longer looks like it was
+"changed by the other PC", so the app never copies its own write back into the
+clipboard and never hammers the flash drive in a tight loop.
+
+Both snapshots are updated **only after a successful write**. If
+`clipboard.WriteAll()` fails (Windows clipboard is temporarily locked by another
+process), the state stays untouched and the transfer is retried on the next
+tick — instead of being silently forgotten and then overwritten by stale data.
+
+### Real-world latency
+
+Because this is polling and not an interrupt, the transfer is not instantaneous:
+
+```text
+ PC A:  Ctrl+C
+   |      0..1 s   (waits for its own next tick)
+   v
+ PC A writes clipboard_sync.txt to the flash drive
+   |      ~0 s
+   v
+ PC B:  waits for ITS next tick
+   |      0..1 s
+   v
+ PC B reads the file  ->  updates its own clipboard
+```
+
+| Metric | Value |
+|---|---|
+| Typical end-to-end delay | ~1 second |
+| Worst case | ~2 seconds |
+| Idle cost per tick | 2 × `os.Stat` + 1 clipboard read |
+| Max synced payload | 2 MB |
+
+In practice this is invisible: by the time you flip the KVM switch and reach for
+the mouse, the text is already sitting in the target machine's clipboard.
 
 ---
 
@@ -65,8 +148,10 @@ When using a hardware KVM switch to toggle between two computers (e.g., Work Lap
 ## 🏗️ Building from Source
 
 Requirements:
-*   Go 1.18+
-*   GCC (MinGW-w64 or TDM-GCC) for Windows system tray CGO bindings.
+*   Go 1.25+ — must match `go.mod` and `.github/workflows/build.yml`.
+*   **No C toolchain required.** On Windows `systray` talks to the shell through pure
+    `syscall` / `golang.org/x/sys/windows` bindings (no CGO), so the build works even
+    with `CGO_ENABLED=0`. MinGW/TDM-GCC is only needed if you target Linux or macOS.
 
 ```bash
 # Clone the repository

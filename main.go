@@ -259,9 +259,15 @@ func runSyncLoop() {
 
 		// А: Флешка -> Буфер
 		if currFile != lastFileContent && currFile != "" && currFile != currClip {
-			clipboard.WriteAll(currFile)
-			lastFileContent = currFile
-			lastClipboardContent = currFile
+			// Снимки состояния обновляем ТОЛЬКО при успешной записи в буфер.
+			// Иначе программа посчитает, что данные из файла уже в буфере, и на
+			// следующем тике направление Б запишет устаревшее содержимое буфера
+			// обратно на флешку, затерев свежие данные второго компьютера.
+			// При ошибке lastFileContent не обновляется -> повтор на следующем тике.
+			if err := clipboard.WriteAll(currFile); err == nil {
+				lastFileContent = currFile
+				lastClipboardContent = currFile
+			}
 			continue
 		}
 
