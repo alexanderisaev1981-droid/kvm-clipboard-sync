@@ -130,6 +130,31 @@ after a KVM switch — so it can never race with a write in progress. Temp names
 never collide with `clipboard_sync.txt`, so the loop cannot mistake one for real
 content either.
 
+### Error reporting
+
+Every failure used to be silent — the loop just retried. These are now surfaced
+as tray balloon notifications:
+
+| Key | Reported when |
+|---|---|
+| `clip-read` | `clipboard.ReadAll()` fails |
+| `clip-write` | text from the stick could not be put into the clipboard |
+| `file-write` | `writeFileAtomic()` failed — write-protected or full stick, drive pulled out |
+| `oversize` | copied text exceeds the 2 MB limit and was skipped |
+
+The loop ticks once per second, so notifications are **throttled per key**: the
+first occurrence shows immediately, repeats at most once every 5 minutes, and a
+recovery notification appears when the error clears. The tray tooltip mirrors the
+same state — `KVM Clipboard Sync: E: — работает` or `... — ошибка (1): ...` — so
+a persistent problem stays visible without any popups.
+
+`systray` v1.2.2 exposes no notification API, so `Shell_NotifyIconW` is called
+directly against the icon `systray` already registered; its window class
+(`SystrayClass`) and icon id (`100`) are fixed inside the library. The window is
+looked up by class name **within our own process only**, so no second tray icon
+is ever created and another `systray`-based application cannot be hit by
+mistake.
+
 ### Real-world latency
 
 Because this is polling and not an interrupt, the transfer is not instantaneous:
@@ -169,6 +194,7 @@ the mouse, the text is already sitting in the target machine's clipboard.
 *   **Single-Instance Lock:** Built-in loopback socket lock prevents duplicate processes.
 *   **Bi-directional Smart Sync:** Sync triggers only when clipboard or file content genuinely changes, avoiding unnecessary disk writes.
 *   **Crash-Safe Writes:** Temp file + `fsync` + atomic rename, so flipping the KVM in the middle of a transfer can never leave a truncated `clipboard_sync.txt` on the stick.
+*   **Visible Failure Reporting:** Tray balloon notifications and a live tooltip tell you when the clipboard is locked, the stick is write-protected, or the copied text exceeds the 2 MB limit — throttled per error so a persistent failure cannot spam you.
 
 ---
 

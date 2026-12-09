@@ -2,15 +2,19 @@ package main
 
 import (
 	"embed"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/atotto/clipboard"
 	"github.com/getlantern/systray"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -84,6 +88,209 @@ func setAutoStart(enable bool) error {
 	return k.DeleteValue(appName)
 }
 
+// --- УВЕДОМЛЕНИЯ В ТРЕЙ ---
+//
+// getlantern/systray v1.2.2 не предоставляет API для всплывающих уведомлений,
+// поэтому Shell_NotifyIconW вызывается напрямую. Библиотека регистрирует иконку
+// с жёстко заданными параметрами (класс окна "SystrayClass", uID = 100), что
+// позволяет показать balloon на уже существующей иконке, не создавая вторую.
+
+const (
+	trayWindowClass = "SystrayClass" // имя класса окна, заданное в systray_windows.go
+	trayIconID      = 100            // uID иконки, заданный там же
+
+	// Флаги Win32 для Shell_NotifyIcon и NOTIFYICONDATA
+	nimModify = 0x00000001
+	nifInfo   = 0x00000010
+	niifInfo  = 0x00000001
+	niifWarn  = 0x00000002
+	niifError = 0x00000003
+
+	// Цикл синхронизации работает раз в секунду, поэтому о длящейся ошибке
+	// напоминаем редко — иначе уведомления шли бы непрерывным потоком.
+	notifyRepeatDelay = 5 * time.Minute
+)
+
+// errTrayWindowNotFound означает, что окно systray не найдено: иконка ещё не
+// создана или уже уничтожена.
+var errTrayWindowNotFound = errors.New("окно трея SystrayClass не найдено")
+
+// notifyIconData зеркально повторяет Win32-структуру NOTIFYICONDATAW. Порядок и
+// размеры полей должны совпадать побайтно, поэтому объявление скопировано из
+// systray_windows.go.
+type notifyIconData struct {
+	Size        uint32
+	Wnd         windows.Handle
+	ID          uint32
+	Flags       uint32
+	CallbackMsg uint32
+	Icon        windows.Handle
+	Tip         [128]uint16
+	State       uint32
+	StateMask   uint32
+	Info        [256]uint16
+	Timeout     uint32
+	Version     uint32
+	InfoTitle   [64]uint16
+	InfoFlags   uint32
+	GuidItem    windows.GUID
+	BalloonIcon windows.Handle
+}
+
+var pShellNotifyIcon = windows.NewLazySystemDLL("shell32.dll").NewProc("Shell_NotifyIconW")
+
+// findTrayWindow ищет скрытое окно, которое systray создал для своей иконки.
+//
+// Перечисление ограничено собственным процессом: имя класса "SystrayClass"
+// одинаково у всех приложений на getlantern/systray, поэтому глобальный
+// FindWindow мог бы вернуть окно чужой программы, и уведомление повисло бы на
+// чужой иконке.
+func findTrayWindow() (windows.HWND, error) {
+	pid := windows.GetCurrentProcessId()
+
+	var found windows.HWND
+	callback := windows.NewCallback(func(hwnd windows.HWND, lParam uintptr) uintptr {
+		var wndPID uint32
+		if _, err := windows.GetWindowThreadProcessId(hwnd, &wndPID); err != nil || wndPID != pid {
+			return 1 // чужое окно — продолжаем перечисление
+		}
+		var buf [64]uint16
+		if n, err := windows.GetClassName(hwnd, &buf[0], int32(len(buf))); err == nil && n > 0 {
+			if windows.UTF16ToString(buf[:n]) == trayWindowClass {
+				found = hwnd
+				return 0 // найдено — останавливаем перечисление
+			}
+		}
+		return 1
+	})
+
+	if err := windows.EnumWindows(callback, nil); err != nil {
+		return 0, err
+	}
+	if found == 0 {
+		return 0, errTrayWindowNotFound
+	}
+	return found, nil
+}
+
+// copyUTF16 копирует строку в фиксированный UTF-16 буфер Win32-структуры,
+// обрезая её по границе и сохраняя завершающий ноль.
+func copyUTF16(dst []uint16, src string) {
+	if len(dst) == 0 {
+		return // иначе utf[:len(dst)-1] дал бы отрицательный индекс
+	}
+	src = strings.ReplaceAll(src, "\x00", " ") // UTF16FromString не принимает NUL
+	utf, err := windows.UTF16FromString(src)
+	if err != nil {
+		return
+	}
+	if len(utf) > len(dst) {
+		utf = append(utf[:len(dst)-1], 0)
+	}
+	copy(dst, utf)
+}
+
+// showTrayNotification показывает всплывающее уведомление на иконке трея.
+//
+// В Flags выставляется только NIF_INFO, поэтому уже установленные иконка,
+// подсказка и callback-сообщение не затрагиваются.
+func showTrayNotification(title, message string, iconFlags uint32) error {
+	hwnd, err := findTrayWindow()
+	if err != nil {
+		return err
+	}
+
+	var nid notifyIconData
+	nid.Size = uint32(unsafe.Sizeof(nid))
+	nid.Wnd = windows.Handle(hwnd)
+	nid.ID = trayIconID
+	nid.Flags = nifInfo
+	nid.InfoFlags = iconFlags
+	copyUTF16(nid.Info[:], message)
+	copyUTF16(nid.InfoTitle[:], title)
+
+	if res, _, callErr := pShellNotifyIcon.Call(uintptr(nimModify), uintptr(unsafe.Pointer(&nid))); res == 0 {
+		return callErr
+	}
+	return nil
+}
+
+// updateTooltip обновляет подсказку иконки, чтобы длящееся состояние было видно
+// и без всплывающих окон.
+func updateTooltip(status string) {
+	systray.SetTooltip("KVM Clipboard Sync: " + getCurrentDrive() + " — " + status)
+}
+
+// trayNotifier ограничивает частоту уведомлений и помнит, какие ошибки сейчас
+// активны.
+//
+// Первое возникновение ошибки показывается сразу, повторные — не чаще раза в
+// notifyRepeatDelay. Когда ошибка исчезает, показывается уведомление о
+// восстановлении, чтобы не приходилось гадать, заработало ли уже.
+type trayNotifier struct {
+	mu      sync.Mutex
+	last    map[string]time.Time
+	failing map[string]bool
+}
+
+var notifier = &trayNotifier{
+	last:    make(map[string]time.Time),
+	failing: make(map[string]bool),
+}
+
+// fail сообщает об ошибке синхронизации.
+func (n *trayNotifier) fail(key, title, message string, iconFlags uint32) {
+	n.mu.Lock()
+	if n.failing[key] {
+		if last, seen := n.last[key]; seen && time.Since(last) < notifyRepeatDelay {
+			n.mu.Unlock()
+			return
+		}
+	}
+	n.failing[key] = true
+	n.last[key] = time.Now()
+	broken := len(n.failing)
+	n.mu.Unlock()
+
+	updateTooltip(fmt.Sprintf("ошибка (%d): %s", broken, title))
+	_ = showTrayNotification(title, message, iconFlags)
+}
+
+// ok фиксирует успешную операцию: если ключ до этого был в ошибке, показываем
+// уведомление о восстановлении.
+func (n *trayNotifier) ok(key, title string) {
+	n.mu.Lock()
+	if !n.failing[key] {
+		n.mu.Unlock()
+		return
+	}
+	delete(n.failing, key)
+	delete(n.last, key)
+	broken := len(n.failing)
+	n.mu.Unlock()
+
+	if broken == 0 {
+		updateTooltip("работает")
+		_ = showTrayNotification(title+" — восстановлено", "Синхронизация снова работает.", niifInfo)
+	} else {
+		updateTooltip(fmt.Sprintf("ошибка (%d)", broken))
+	}
+}
+
+// refreshTooltip перерисовывает подсказку — например, после смены диска в меню,
+// когда буква диска в тексте устаревает.
+func (n *trayNotifier) refreshTooltip() {
+	n.mu.Lock()
+	broken := len(n.failing)
+	n.mu.Unlock()
+
+	if broken == 0 {
+		updateTooltip("работает")
+	} else {
+		updateTooltip(fmt.Sprintf("ошибка (%d)", broken))
+	}
+}
+
 func main() {
 	initAppDir()
 
@@ -110,7 +317,7 @@ func onReady() {
 	iconData, _ := iconFs.ReadFile("icon.ico")
 	systray.SetIcon(iconData)
 	systray.SetTitle("KVM Clipboard Sync")
-	systray.SetTooltip("Синхронизация буфера")
+	updateTooltip("работает")
 
 	// --- МЕНЮ ВЫБОРА ДИСКА ---
 	mDrives := systray.AddMenuItem("Выбрать диск", "Текущий диск: "+currentDrive)
@@ -182,6 +389,7 @@ func onReady() {
 			}
 
 			mDrives.SetTooltip("Текущий диск: " + chosenLetter)
+			notifier.refreshTooltip() // буква диска в подсказке иконки устарела
 		}
 	}()
 
@@ -328,8 +536,11 @@ func runSyncLoop() {
 		// 2. Читаем буфер
 		currClip, err := clipboard.ReadAll()
 		if err != nil {
+			notifier.fail("clip-read", "Буфер обмена недоступен",
+				"Синхронизация приостановлена, попытка повторится.\n"+err.Error(), niifError)
 			continue
 		}
+		notifier.ok("clip-read", "Буфер обмена")
 
 		// 3. Читаем файл, если он существует
 		var currFile string
@@ -352,6 +563,10 @@ func runSyncLoop() {
 			if err := clipboard.WriteAll(currFile); err == nil {
 				lastFileContent = currFile
 				lastClipboardContent = currFile
+				notifier.ok("clip-write", "Буфер обмена")
+			} else {
+				notifier.fail("clip-write", "Не удалось записать в буфер обмена",
+					"Текст с флешки не перенесён, попытка повторится.\n"+err.Error(), niifError)
 			}
 			continue
 		}
@@ -359,12 +574,24 @@ func runSyncLoop() {
 		// Б: Буфер -> Флешка
 		if currClip != lastClipboardContent && currClip != "" {
 			// Проверка размера текста в буфере обмена (до 2 МБ)
-			if len([]byte(currClip)) <= maxSyncBytes && currClip != currFile {
-				// Атомарная запись: целевой файл никогда не бывает обрезанным,
-				// а байты гарантированно на носителе до подмены имени. При сбое
-				// lastFileContent не обновляется -> повтор на следующем тике.
-				if err := writeFileAtomic(currentPath, []byte(currClip)); err == nil {
-					lastFileContent = currClip
+			if len([]byte(currClip)) > maxSyncBytes {
+				notifier.fail("oversize", "Текст слишком большой для синхронизации",
+					fmt.Sprintf("В буфере %.2f МБ при лимите %d МБ — на флешку ничего не записано.",
+						float64(len(currClip))/(1024*1024), maxSyncBytes/(1024*1024)),
+					niifWarn)
+			} else {
+				notifier.ok("oversize", "Размер текста")
+				if currClip != currFile {
+					// Атомарная запись: целевой файл никогда не бывает обрезанным,
+					// а байты гарантированно на носителе до подмены имени. При сбое
+					// lastFileContent не обновляется -> повтор на следующем тике.
+					if err := writeFileAtomic(currentPath, []byte(currClip)); err == nil {
+						lastFileContent = currClip
+						notifier.ok("file-write", "Запись на флешку")
+					} else {
+						notifier.fail("file-write", "Не удалось записать на флешку",
+							getCurrentDrive()+" — попытка повторится.\n"+err.Error(), niifError)
+					}
 				}
 			}
 			lastClipboardContent = currClip
