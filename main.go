@@ -22,6 +22,7 @@ const (
 	syncFileName   = "clipboard_sync.txt"
 	configFileName = "settings.txt"
 	maxSyncBytes   = 2 * 1024 * 1024 // 2 МБ максимальный размер для синхронизации
+	tmpSuffix      = ".tmp-*"        // шаблон os.CreateTemp: '*' заменяется случайным числом
 )
 
 // Переменные состояния
@@ -219,15 +220,86 @@ func onExit() {
 	// Очистка при выходе
 }
 
-func getFullSyncPath() string {
+// getCurrentDrive возвращает выбранную букву диска под блокировкой чтения
+func getCurrentDrive() string {
 	driveMutex.RLock()
 	defer driveMutex.RUnlock()
-	return filepath.Join(currentDrive+`\`, syncFileName)
+	return currentDrive
+}
+
+func getFullSyncPath() string {
+	return filepath.Join(getCurrentDrive()+`\`, syncFileName)
+}
+
+// writeFileAtomic записывает данные так, что целевой файл в любой момент
+// содержит либо прежнее содержимое целиком, либо новое целиком — никогда
+// частичное.
+//
+// Это важно именно для KVM-сценария: пользователь переключает тумблер почти
+// сразу после копирования, и флешка физически отключается от хоста в
+// произвольный момент. Обычный os.WriteFile сначала выполняет O_TRUNC, поэтому
+// прерывание оставляет пустой или обрезанный файл, а без fsync данные могут
+// остаться в кэше записи Windows и вовсе не дойти до носителя.
+func writeFileAtomic(path string, data []byte) error {
+	// Временный файл создаётся в том же каталоге: переименование атомарно
+	// только в пределах одной файловой системы.
+	tmp, err := os.CreateTemp(filepath.Dir(path), syncFileName+tmpSuffix)
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+
+	// При любом сбое убираем за собой временный файл.
+	done := false
+	defer func() {
+		if !done {
+			tmp.Close()
+			os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	// File.Sync() на Windows вызывает FlushFileBuffers: байты гарантированно
+	// оказываются на физическом носителе ДО того, как файл станет видимым под
+	// целевым именем.
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	// На Windows os.Rename выполняется через MoveFileEx с флагом
+	// MOVEFILE_REPLACE_EXISTING, то есть атомарно подменяет целевой файл.
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+
+	done = true
+	return nil
+}
+
+// cleanupStaleTempFiles удаляет осиротевшие временные файлы, оставшиеся после
+// аварийного завершения процесса или физического отключения флешки между
+// созданием временного файла и его переименованием.
+//
+// Их имена отличаются от syncFileName, поэтому цикл синхронизации никогда не
+// примет временный файл за полезное содержимое.
+func cleanupStaleTempFiles(dir string) {
+	matches, err := filepath.Glob(filepath.Join(dir, syncFileName+tmpSuffix))
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		os.Remove(m)
+	}
 }
 
 func runSyncLoop() {
 	lastClipboardContent := ""
 	lastFileContent := ""
+	cleanedDrive := ""
 
 	for {
 		time.Sleep(1 * time.Second)
@@ -237,7 +309,20 @@ func runSyncLoop() {
 		// 1. Проверка доступности диска/папки
 		dir := filepath.Dir(currentPath)
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			// Диск пропал — KVM переключён на другой компьютер. Сбрасываем
+			// признак уборки, чтобы при возвращении флешки убрать сирот,
+			// оставшихся от записи, прерванной этим самым переключением.
+			cleanedDrive = ""
 			continue
+		}
+
+		// 1.1. Однократная уборка осиротевших временных файлов при появлении
+		// диска (или после смены диска в меню трея). Флешка в каждый момент
+		// времени подключена только к одному компьютеру, поэтому гонки между
+		// хостами не возникает — мусор может остаться лишь от прерванной записи.
+		if drive := getCurrentDrive(); drive != cleanedDrive {
+			cleanupStaleTempFiles(dir)
+			cleanedDrive = drive
 		}
 
 		// 2. Читаем буфер
@@ -275,7 +360,10 @@ func runSyncLoop() {
 		if currClip != lastClipboardContent && currClip != "" {
 			// Проверка размера текста в буфере обмена (до 2 МБ)
 			if len([]byte(currClip)) <= maxSyncBytes && currClip != currFile {
-				if err := os.WriteFile(currentPath, []byte(currClip), 0644); err == nil {
+				// Атомарная запись: целевой файл никогда не бывает обрезанным,
+				// а байты гарантированно на носителе до подмены имени. При сбое
+				// lastFileContent не обновляется -> повтор на следующем тике.
+				if err := writeFileAtomic(currentPath, []byte(currClip)); err == nil {
 					lastFileContent = currClip
 				}
 			}

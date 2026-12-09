@@ -94,6 +94,42 @@ Both snapshots are updated **only after a successful write**. If
 process), the state stays untouched and the transfer is retried on the next
 tick — instead of being silently forgotten and then overwritten by stale data.
 
+### Crash-safe writes
+
+The KVM switch is flipped **by hand, at an arbitrary moment** — quite possibly
+while the app is writing to the flash drive. That is the real hazard here: the
+drive is only ever attached to one computer at a time, so two hosts never write
+concurrently, but a switch can always land in the middle of a write.
+
+A plain `os.WriteFile()` truncates the target first and only then fills it, so an
+interruption mid-write leaves an empty or half-written `clipboard_sync.txt`.
+Without an explicit flush the bytes may also still be sitting in the Windows
+write cache, never reaching the media before the drive is switched away.
+
+Writes therefore go through `writeFileAtomic()`:
+
+```text
+   clipboard_sync.txt.tmp-<random>    created in the SAME directory
+            |  write
+            v
+        tmp.Sync()                    FlushFileBuffers: bytes are physically
+            |                         on the stick before anything is visible
+            v
+   rename -> clipboard_sync.txt       MoveFileEx(MOVEFILE_REPLACE_EXISTING)
+```
+
+The visible file is therefore **either the complete previous content or the
+complete new content — never a fragment**. If any step fails, the temp file is
+removed, `lastFileContent` stays untouched and the transfer is retried on the
+next tick: the same *commit only on success* rule as above.
+
+Orphaned temp files (killed process, or the drive yanked between create and
+rename) are swept by `cleanupStaleTempFiles()`. It runs **inside the sync loop
+goroutine only** — once per drive, and again every time the drive reappears
+after a KVM switch — so it can never race with a write in progress. Temp names
+never collide with `clipboard_sync.txt`, so the loop cannot mistake one for real
+content either.
+
 ### Real-world latency
 
 Because this is polling and not an interrupt, the transfer is not instantaneous:
@@ -132,6 +168,7 @@ the mouse, the text is already sitting in the target machine's clipboard.
 *   **Flash Storage Protection:** Built-in 2 MB safety cap prevents USB controller wear and system lockups when copying massive database dumps or log files.
 *   **Single-Instance Lock:** Built-in loopback socket lock prevents duplicate processes.
 *   **Bi-directional Smart Sync:** Sync triggers only when clipboard or file content genuinely changes, avoiding unnecessary disk writes.
+*   **Crash-Safe Writes:** Temp file + `fsync` + atomic rename, so flipping the KVM in the middle of a transfer can never leave a truncated `clipboard_sync.txt` on the stick.
 
 ---
 
