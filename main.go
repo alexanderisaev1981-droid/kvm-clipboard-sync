@@ -22,6 +22,7 @@ import (
 
 const (
 	appName        = "KVMClipboardSync"
+	appVersion     = "1.0.4" // версия релиза; обновляется вместе с тегом на GitHub
 	lockPort       = "127.0.0.1:54321"
 	syncFileName   = "clipboard_sync.txt"
 	configFileName = "settings.txt"
@@ -218,7 +219,7 @@ func showTrayNotification(title, message string, iconFlags uint32) error {
 // updateTooltip обновляет подсказку иконки, чтобы длящееся состояние было видно
 // и без всплывающих окон.
 func updateTooltip(status string) {
-	systray.SetTooltip("KVM Clipboard Sync: " + getCurrentDrive() + " — " + status)
+	systray.SetTooltip(fmt.Sprintf("%s v%s: %s — %s", appName, appVersion, getCurrentDrive(), status))
 }
 
 // trayNotifier ограничивает частоту уведомлений и помнит, какие ошибки сейчас
@@ -316,7 +317,7 @@ func main() {
 func onReady() {
 	iconData, _ := iconFs.ReadFile("icon.ico")
 	systray.SetIcon(iconData)
-	systray.SetTitle("KVM Clipboard Sync")
+	systray.SetTitle(fmt.Sprintf("%s v%s", appName, appVersion))
 	updateTooltip("работает")
 
 	// --- МЕНЮ ВЫБОРА ДИСКА ---
